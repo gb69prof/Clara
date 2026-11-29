@@ -26,7 +26,7 @@ test('native conversation entrypoint is separate from global launcher and preser
  const global=tools.find(t=>t.name==='clara_open'),thread=tools.find(t=>t.name==='clara_conversation');
  assert.deepEqual(global._meta['openai/ui'].entrypoints,[{type:'global'}]);
  assert.deepEqual(thread._meta['openai/ui'].entrypoints,[{type:'thread'}]);
- assert.equal(thread._meta.ui.resourceUri,'ui://clara/scrivania-v9.html');
+ assert.equal(thread._meta.ui.resourceUri,'ui://clara/scrivania-v10.html');
  for(const name of ['clara_state','clara_command','clara_chat_read'])assert.equal(tools.find(t=>t.name===name)._meta['openai/widgetAccessible'],true);
  const result=await rpc(db,'tools/call',{name:'clara_conversation',arguments:{}});
  assert.equal(result.value.result.structuredContent.projects.length,1);
@@ -105,4 +105,18 @@ test('MCP discovers and returns actual dialogue delivery tools',async()=>{
  assert.equal(delivered.value.result.structuredContent.chat.status,'answered');
  const read=await rpc(db,'tools/call',{name:'clara_chat_read',arguments:{requestId}});
  assert.equal(read.value.result.structuredContent.chat.reply,'Risposta effettiva');
+});
+
+test('linked exchanges return only their own context and do not change operational state',async()=>{
+ const db=database();await create(db);const before=(await readState(db)).state;
+ const first=crypto.randomUUID(),second=crypto.randomUUID(),unrelated=crypto.randomUUID();
+ await createChat(db,{requestId:first,message:'Prima domanda',responseMode:'text'});
+ await replyChat(db,{requestId:first,reply:'Prima risposta'});
+ await createChat(db,{requestId:unrelated,message:'Altro dialogo',responseMode:'text'});
+ await createChat(db,{requestId:second,message:'Continua da prima',responseMode:'text',previousRequestId:first});
+ const read=await readChat(db,second);assert.equal(read.context.length,1);assert.equal(read.context[0].reply,'Prima risposta');assert.equal(read.contextIncomplete,false);
+ await assert.rejects(createChat(db,{requestId:second,message:'Continua da prima',responseMode:'text',previousRequestId:unrelated}));
+ await assert.rejects(createChat(db,{requestId:crypto.randomUUID(),message:'No',responseMode:'text',previousRequestId:crypto.randomUUID()}));
+ const {dialogues,...after}=(await readState(db)).state;const {dialogues:old,...prior}=before;assert.deepEqual(after,prior);
+ await mutate(db,state=>{state.dialogues.find(c=>c.id===first).createdAt=1;});assert.equal((await readChat(db,second)).contextIncomplete,true);
 });
