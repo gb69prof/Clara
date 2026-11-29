@@ -22,6 +22,8 @@ window.ClaraTransport = (() => {
   function acceptState(result) {
     const value = result?._meta?.claraState || result?.structuredContent;
     if (value?.state) window.dispatchEvent(new CustomEvent('clara:state', {detail:value}));
+    const chat=result?.structuredContent?.chat || result?.chat;
+    if(chat?.id)window.dispatchEvent(new CustomEvent('clara:reply',{detail:chat}));
   }
   function applyPath(path) {
     try {
@@ -43,6 +45,7 @@ window.ClaraTransport = (() => {
     const aliasMessage = typeof compatibility()?.sendFollowUpMessage === 'function';
     return {
       embedded, connected: initialized || aliasMessage,
+      siteAccess: !embedded || location.host === 'clara-scrivania-gbprof.gbprof.chatgpt.site',
       canMessage: nativeMessage || aliasMessage,
       canCallTools: (initialized && !!hostCapabilities.serverTools) || typeof compatibility()?.callTool === 'function',
       transport: nativeMessage ? 'mcp' : aliasMessage ? 'compatibility' : embedded ? 'unavailable' : 'standalone',
@@ -70,7 +73,7 @@ window.ClaraTransport = (() => {
     } else if (msg.method === 'ui/notifications/tool-input' && msg.params?.arguments?.path) applyPath(msg.params.arguments.path);
   });
   const ready = embedded ? request('ui/initialize', {
-    appInfo:{name:'Clara', version:'9.0.0'}, appCapabilities:{availableDisplayModes:['fullscreen','inline']}, protocolVersion:'2026-01-26'
+    appInfo:{name:'Clara', version:'10.0.0'}, appCapabilities:{availableDisplayModes:['fullscreen','inline']}, protocolVersion:'2026-01-26'
   }, 8000).then(result => {
     initialized = true; hostContext = result.hostContext || {}; hostCapabilities = result.hostCapabilities || {};
     window.parent.postMessage({jsonrpc:'2.0', method:'ui/notifications/initialized', params:{}}, '*');
@@ -81,7 +84,11 @@ window.ClaraTransport = (() => {
     await ready;
     let result;
     if (initialized && hostCapabilities.serverTools) result = await request('tools/call', {name, arguments:args});
-    else if (typeof compatibility()?.callTool === 'function') result = await compatibility().callTool(name, args);
+    else if (typeof compatibility()?.callTool === 'function') {
+      let timer;
+      try {result=await Promise.race([compatibility().callTool(name,args),new Promise((_,reject)=>{timer=setTimeout(()=>reject(error('Lo strumento non ha confermato il risultato. Riprova usando la stessa richiesta.', 'HOST_TIMEOUT')),12000);})]);}
+      finally {clearTimeout(timer);}
+    }
     else throw error('Gli strumenti di Clara non sono disponibili in questo pannello. Apri il plugin nella conversazione.', 'NO_TOOLS');
     if (result?.isError) throw error(result.content?.find(c=>c.type==='text')?.text || 'Operazione non riuscita.', 'TOOL_ERROR');
     return result?._meta?.claraState || result?.structuredContent || result;
@@ -92,7 +99,7 @@ window.ClaraTransport = (() => {
       const response=await fetch(path, {method:body?'POST':'GET', headers:body?{'Content-Type':'application/json'}:{}, body:body?JSON.stringify(body):undefined, credentials:'same-origin', cache:'no-store', signal:controller.signal});
       if (response.redirected) throw new Error('Accedi con il tuo account ChatGPT al sito di Clara.');
       const data=await response.json();
-      if (!response.ok) throw new Error(data.error || 'Archivio non disponibile.');
+      if (!response.ok) throw error(data.error || 'Archivio non disponibile.', response.status===404?'NOT_FOUND':'HTTP_ERROR');
       return data;
     } finally {clearTimeout(timer);}
   }
@@ -121,8 +128,17 @@ window.ClaraTransport = (() => {
     }
     throw error('Apri Clara accanto alla conversazione ChatGPT che vuoi continuare. Qui puoi copiare il messaggio.', 'NO_CONVERSATION');
   }
+  async function route(name,args,path,body){
+    await ready;
+    if(capabilities().canCallTools)return call(name,args);
+    // A Site preview iframe is not necessarily an MCP app. Only the actual
+    // Site origin (or a top-level page) may fall back to its own HTTP API.
+    if(capabilities().siteAccess)return http(path,body);
+    throw error('Archivio non collegato al pannello. Riapri Clara con il plugin autorizzato.', 'NO_TOOLS');
+  }
   return {embedded, ready:()=>ready, capabilities, message,
-    load:()=>embedded?call('clara_state',{}):http('/api/state'),
-    command:payload=>embedded?call('clara_command',payload):http('/api/command',payload),
-    chatRead:id=>embedded?call('clara_chat_read',{requestId:id}):http('/api/chat?id='+encodeURIComponent(id))};
+    load:()=>route('clara_state',{},'/api/state'),
+    command:payload=>route('clara_command',payload,'/api/command',payload),
+    chatCreate:payload=>route('clara_chat_request',payload,'/api/chat',payload),
+    chatRead:id=>route('clara_chat_read',{requestId:id},'/api/chat?id='+encodeURIComponent(id))};
 })();
